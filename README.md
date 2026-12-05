@@ -118,7 +118,7 @@ interpretation, and worked examples.
 
 ## Quick Start: Ask a PDF
 
-1. Install the dependencies:
+1. Install the dependencies with Python 3.11 or newer:
 
 ```bash
 python3 -m venv .venv

@@ -16,11 +16,14 @@ RUN pip install -r requirements-semantic.txt -r requirements-backend.txt
 COPY scripts/ scripts/
 COPY backend/ backend/
 
+# Switch to the unprivileged user before downloading, so the model cache belongs
+# to the user the server runs as. Downloading as root and then running chown
+# would copy the ~1 GB cache into another layer.
+RUN useradd --create-home app && mkdir data .models && chown app data .models
+USER app
+
 # Download the models at build time, so a container starts without network access.
 RUN python -c "from backend.pipeline import load_models; load_models(local_files_only=False)"
-
-RUN useradd --create-home app && mkdir data && chown app data
-USER app
 
 ENV HF_HUB_OFFLINE=1 \
     RAG_DB_PATH=/app/data/rag.db

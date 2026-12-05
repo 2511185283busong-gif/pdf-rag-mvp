@@ -153,6 +153,25 @@ def mark_failed(conn: sqlite3.Connection, document_id: int, error: str) -> None:
         )
 
 
+def restart_failed(conn: sqlite3.Connection, document_id: int) -> bool:
+    """Set a failed document back to processing, so it can be processed again.
+
+    Returns False if the document is not failed. Checking the status in the UPDATE
+    itself means that of two parallel retries, only one restarts the document.
+    """
+    with conn:
+        cursor = conn.execute(
+            "UPDATE documents "
+            "SET status = 'processing', error = NULL, page_count = NULL, "
+            "ocr_pages = NULL, embedding_model = NULL "
+            "WHERE id = ? AND status = 'failed'",
+            (document_id,),
+        )
+        if cursor.rowcount:
+            conn.execute("DELETE FROM chunks WHERE document_id = ?", (document_id,))
+    return cursor.rowcount > 0
+
+
 def fail_unfinished(conn: sqlite3.Connection) -> int:
     """Mark documents still 'processing' as failed and return how many there were.
 

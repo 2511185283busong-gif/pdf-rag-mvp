@@ -12,47 +12,12 @@ from fastapi.testclient import TestClient
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from backend import db  # noqa: E402
 from backend.main import Settings, create_app  # noqa: E402
 from backend.pipeline import DeepSeekConfig, DeepSeekError, DeepSeekTimeout, Models  # noqa: E402
-
-
-def make_pdf(pages: list[list[str]]) -> bytes:
-    """Build a small text PDF by hand, so tests parse a real file without fixtures."""
-    font_id = 3 + 2 * len(pages)
-    objects = [
-        "<< /Type /Catalog /Pages 2 0 R >>",
-        "<< /Type /Pages /Kids [{}] /Count {} >>".format(
-            " ".join(f"{3 + 2 * index} 0 R" for index in range(len(pages))), len(pages)
-        ),
-    ]
-    for index, lines in enumerate(pages):
-        text = " ".join(f"({line}) Tj T*" for line in lines)
-        stream = f"BT /F1 12 Tf 14 TL 72 720 Td {text} ET"
-        objects.append(
-            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
-            f"/Contents {4 + 2 * index} 0 R /Resources << /Font << /F1 {font_id} 0 R >> >> >>"
-        )
-        objects.append(f"<< /Length {len(stream)} >>\nstream\n{stream}\nendstream")
-    objects.append("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
-
-    output = "%PDF-1.4\n"
-    offsets = []
-    for number, body in enumerate(objects, start=1):
-        offsets.append(len(output))
-        output += f"{number} 0 obj\n{body}\nendobj\n"
-    xref = len(output)
-    output += f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n"
-    output += "".join(f"{offset:010d} 00000 n \n" for offset in offsets)
-    output += f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
-    return output.encode("latin-1")
-
-
-FRUIT_PDF = make_pdf(
-    [["Apples are red and grow on trees."], ["Bananas are yellow and grow in bunches."]]
-)
-EMPTY_PDF = make_pdf([[]])
+from pdf_fixture import EMPTY_PDF, FRUIT_PDF  # noqa: E402
 
 
 class FakeEmbedder:

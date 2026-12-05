@@ -1,0 +1,14 @@
+.git
+.github
+.venv
+.models
+.env
+__pycache__
+*.py[cod]
+*.pdf
+parsed
+chunks
+data
+reports
+applications
+assets

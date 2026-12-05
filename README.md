@@ -41,6 +41,8 @@ flowchart LR
 - Evidence-bounded DeepSeek answers citing source IDs and exact pages, with a check
   that flags citations outside the retrieved sources.
 - A Streamlit demo for PDF upload, question answering, and source inspection.
+- A FastAPI service that processes uploads in the background and stores chunks and
+  vectors in SQLite.
 - Manually labelled retrieval evaluation with Hit@K and MRR@K on two documents,
   plus unit tests in CI.
 
@@ -114,7 +116,8 @@ interpretation, and worked examples.
 | Evidence-grounded DeepSeek answer generation | Supported |
 | OCR for scanned PDFs and image understanding | Not implemented |
 | Structured recovery for complex tables or double-column layouts | Not implemented |
-| Persistent vector database or multi-document indexing service | Not implemented; embeddings are computed in memory per document |
+| HTTP API storing each document's chunks and vectors in SQLite | Supported |
+| Vector database or search across several documents | Not implemented |
 
 ## Quick Start: Ask a PDF
 
@@ -177,6 +180,52 @@ scores.
 ![PDF upload and question](assets/demo-upload-and-question.png)
 
 ![Cited answer and sources](assets/demo-answer-and-sources.png)
+
+## HTTP API
+
+`backend/` serves the same pipeline over HTTP with FastAPI. An upload is parsed,
+chunked and embedded once in the background, and its chunks and vectors are stored
+in SQLite, so a question only embeds the question itself.
+
+```bash
+.venv/bin/python -m pip install -r requirements-semantic.txt -r requirements-backend.txt
+```
+
+```bash
+.venv/bin/uvicorn backend.main:app
+```
+
+The models load at startup. Set `RAG_ALLOW_MODEL_DOWNLOAD=1` on a first run without
+cached models. The database defaults to `data/rag.db`; set `RAG_DB_PATH` to change it.
+Interactive documentation is at `http://localhost:8000/docs`.
+
+```bash
+curl -F "file=@/path/to/course.pdf" http://localhost:8000/documents
+```
+
+```bash
+curl http://localhost:8000/documents/1
+```
+
+```bash
+curl -H "content-type: application/json" \
+  -d '{"question": "What is the main conclusion of this document?"}' \
+  http://localhost:8000/documents/1/questions
+```
+
+| Endpoint | Purpose | Responses |
+| --- | --- | --- |
+| `POST /documents` | Upload a PDF | `202` accepted for processing, `200` already uploaded, `413` too large, `415` not a PDF |
+| `GET /documents` | List documents with chunk counts | `200` |
+| `GET /documents/{id}` | Processing status and page counts | `200`, `404` |
+| `POST /documents/{id}/questions` | Answer with cited sources | `200`, `404`, `409` not ready, `422` invalid request, `502`/`504` DeepSeek error or timeout, `503` no API key |
+| `DELETE /documents/{id}` | Delete a document and its chunks | `204`, `404`, `409` still processing |
+| `GET /health` | Loaded model names | `200` |
+
+On the 101-page evaluation lecture, an upload returned in under 10 ms and was ready
+about 3 seconds later. A question took about 1 second including the DeepSeek call,
+and retrieved the same sources as `context_builder.py`. The design and its reasons
+are in [docs/backend-design.md](docs/backend-design.md).
 
 ## Optional Experiment: Bounded Tool Calling
 
@@ -497,8 +546,8 @@ different document topics before comparing methods.
 - Scanned PDFs may produce little text and are marked `needs_ocr: true`; OCR is
   not implemented.
 - Complex double-column layouts and tables are not structurally reconstructed.
-- No persistent vector database is used; embeddings are recomputed in memory
-  for each PDF.
+- The command-line scripts recompute embeddings in memory for each run. The HTTP API
+  stores them in SQLite, but searches one document at a time without a vector index.
 - The semantic models read at most 512 tokens, so overly long chunks are
   truncated by the model. Symbol-heavy text can still exceed this limit.
 - Short pages such as slides are packed together, so one chunk can cite several

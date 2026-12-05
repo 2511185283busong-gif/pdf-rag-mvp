@@ -78,7 +78,7 @@ CREATE TABLE chunks (
 | `GET /documents/{id}` | 查看文档状态 | `200` | `404` |
 | `POST /documents/{id}/questions` | 提问 | `200` | `404`，`409` 文档还没处理完或处理失败，`422` 参数不对，`502` DeepSeek 报错，`503` 没配置 API key，`504` DeepSeek 超时 |
 | `DELETE /documents/{id}` | 删除文档 | `204` | `404`，`409` 正在处理中 |
-| `GET /health` | 服务和模型是否就绪，Docker 会用 | `200` | `503` 模型还没加载好 |
+| `GET /health` | 服务是否在运行，以及加载了哪两个模型，Docker 会用 | `200` | — |
 
 ### 上传：`POST /documents`
 
@@ -166,7 +166,7 @@ ORDER BY d.id DESC;
 
 ## 5. 运行方式
 
-- **模型：** 在 `lifespan` 里加载一次，存在 `app.state`。测试时换成假模型，CI 不需要下载模型。
+- **模型：** 在 `lifespan` 里加载一次，存在 `app.state`。模型加载完服务才开始接收请求，所以 `/health` 不需要“还在加载”的状态。测试时换成假模型，CI 不需要下载模型。
 - **接口用 `def` 而不是 `async def`：** 模型计算和 DeepSeek 请求都是同步阻塞的。普通 `def` 会被 FastAPI 放进线程池执行，不会卡住其他请求。
 - **配置：** API key、数据库路径、上传大小上限都从 `.env` 读取，不写死在代码里。
 - **Python 版本：** CI 要同时跑 3.9 和 3.13，FastAPI 的版本要选两个都支持的，安装时确认。

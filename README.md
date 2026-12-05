@@ -227,6 +227,23 @@ about 3 seconds later. A question took about 1 second including the DeepSeek cal
 and retrieved the same sources as `context_builder.py`. The design and its reasons
 are in [docs/backend-design.md](docs/backend-design.md).
 
+### Run with Docker
+
+The image installs CPU-only PyTorch and downloads both models at build time, so a
+container starts without network access. CI builds it and uploads a PDF to it on
+every pull request.
+
+```bash
+docker build -t pdf-rag .
+```
+
+```bash
+docker run -p 8000:8000 --env-file .env -v pdf-rag-data:/app/data pdf-rag
+```
+
+`--env-file .env` passes `DEEPSEEK_API_KEY`, and the `pdf-rag-data` volume keeps the
+database across container restarts.
+
 ## Optional Experiment: Bounded Tool Calling
 
 `scripts/ask_agent.py` adds a small DeepSeek tool-calling experiment to the

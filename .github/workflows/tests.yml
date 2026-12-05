@@ -25,3 +25,37 @@ jobs:
         run: python -m pip install -r requirements.txt -r requirements-backend.txt numpy
       - name: Run unit tests
         run: python -m unittest discover -s tests
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t pdf-rag .
+      - name: Start container
+        run: docker run -d --name rag -p 8000:8000 pdf-rag
+      - name: Wait for the models to load
+        run: |
+          for attempt in $(seq 60); do
+            curl -fs http://localhost:8000/health && exit 0
+            sleep 2
+          done
+          exit 1
+      # Uploading a real PDF runs parsing, chunking and embedding inside the container.
+      - name: Upload a PDF and wait until it is ready
+        run: |
+          python tests/pdf_fixture.py smoke.pdf
+          curl -fs -F "file=@smoke.pdf" http://localhost:8000/documents
+          for attempt in $(seq 30); do
+            document=$(curl -fs http://localhost:8000/documents/1)
+            echo "$document"
+            case "$document" in
+              *'"ready"'*) exit 0 ;;
+              *'"failed"'*) exit 1 ;;
+            esac
+            sleep 2
+          done
+          exit 1
+      - name: Show container logs
+        if: always()
+        run: docker logs rag

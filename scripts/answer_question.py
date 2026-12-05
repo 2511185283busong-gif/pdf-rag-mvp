@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import re
+import socket
 import sys
 import urllib.error
 import urllib.request
@@ -23,6 +24,14 @@ DEFAULT_DEEPSEEK_MODEL = "deepseek-flash"
 CJK_TEXT = re.compile(r"[\u4e00-\u9fff]")
 CITATION_BRACKET = re.compile(r"\[([^\]]*\bS\d+\b[^\]]*)\]")
 CITATION_ITEM = re.compile(r"\b(S\d+)\b(?:\s*,\s*(?:pages?|pp?\.?|第)\s*(\d[\d\s,\-–]*))?", re.IGNORECASE)
+
+
+class DeepSeekError(RuntimeError):
+    """DeepSeek answered with an error or could not be reached."""
+
+
+class DeepSeekTimeout(DeepSeekError):
+    """DeepSeek did not answer within the timeout."""
 
 
 def load_env_file(path: Path) -> None:
@@ -129,9 +138,14 @@ def call_deepseek(
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         error_body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"DeepSeek API returned HTTP {exc.code}: {error_body}") from exc
+        raise DeepSeekError(f"DeepSeek API returned HTTP {exc.code}: {error_body}") from exc
     except urllib.error.URLError as exc:
-        raise RuntimeError(f"Failed to connect to DeepSeek API: {exc.reason}") from exc
+        # A timeout while connecting arrives wrapped in URLError.
+        if isinstance(exc.reason, socket.timeout):
+            raise DeepSeekTimeout(f"DeepSeek API timed out after {timeout_seconds}s") from exc
+        raise DeepSeekError(f"Failed to connect to DeepSeek API: {exc.reason}") from exc
+    except socket.timeout as exc:
+        raise DeepSeekTimeout(f"DeepSeek API timed out after {timeout_seconds}s") from exc
 
 
 def no_evidence_answer(query: str) -> str:
@@ -203,6 +217,32 @@ def answer_question(
         max_chunk_chars=max_chunk_chars,
         local_files_only=local_files_only,
     )
+    return answer_from_context(
+        query=query,
+        context_result=context_result,
+        api_key=api_key,
+        base_url=base_url,
+        llm_model=llm_model,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        thinking=thinking,
+        reasoning_effort=reasoning_effort,
+        timeout_seconds=timeout_seconds,
+    )
+
+
+def answer_from_context(
+    query: str,
+    context_result: dict[str, Any],
+    api_key: str,
+    base_url: str,
+    llm_model: str,
+    max_tokens: int,
+    temperature: float,
+    thinking: str,
+    reasoning_effort: str,
+    timeout_seconds: int,
+) -> dict[str, Any]:
     if context_result["sources"]:
         response = call_deepseek(
             api_key=api_key,

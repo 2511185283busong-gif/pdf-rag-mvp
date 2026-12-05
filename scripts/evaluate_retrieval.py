@@ -11,6 +11,9 @@ from typing import Any
 
 from rerank_search import (
     DEFAULT_RERANK_MODEL,
+    encode_passages,
+    load_embedding_model,
+    load_rerank_model,
     rerank_candidates,
     retrieve_candidates,
 )
@@ -56,6 +59,11 @@ def evaluate_retrieval(
     if candidate_k < top_k:
         raise ValueError("candidate-k cannot be smaller than top-k.")
 
+    # Load the models and embed the chunks once, not once per case.
+    embedder = load_embedding_model(embedding_model, local_files_only)
+    reranker = load_rerank_model(rerank_model, local_files_only)
+    passage_vectors = encode_passages(embedder, chunks)
+
     evaluated_cases: list[dict[str, Any]] = []
     embedding_metadata: dict[str, Any] | None = None
 
@@ -75,6 +83,8 @@ def evaluate_retrieval(
             model_name=embedding_model,
             candidate_k=min(candidate_k, len(chunks)),
             local_files_only=local_files_only,
+            model=embedder,
+            passage_vectors=passage_vectors,
         )
         embedding_metadata = metadata
         embedding_results = [
@@ -87,6 +97,7 @@ def evaluate_retrieval(
             query=query,
             model_name=rerank_model,
             local_files_only=local_files_only,
+            model=reranker,
         )
         rerank_results = [
             compact_result(item, rank, "rerank_score", item["rerank_score"])

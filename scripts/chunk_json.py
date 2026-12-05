@@ -411,8 +411,22 @@ def build_chunks(
     overlap_chars: int,
 ) -> dict[str, Any]:
     parsed = json.loads(parsed_json_path.read_text(encoding="utf-8"))
+    return build_chunks_from_parsed(
+        parsed, target_chars, max_chars, overlap_chars, input_path=parsed_json_path
+    )
+
+
+def build_chunks_from_parsed(
+    parsed: dict[str, Any],
+    target_chars: int,
+    max_chars: int,
+    overlap_chars: int,
+    input_path: Path | None = None,
+) -> dict[str, Any]:
+    """Chunk the output of parse_pdf directly, without writing it to a file first."""
     source = parsed.get("source", {})
-    document_id = Path(source.get("file_name") or parsed_json_path.stem).stem
+    fallback_name = input_path.stem if input_path else "document"
+    document_id = Path(source.get("file_name") or fallback_name).stem
     pages = parsed.get("pages", [])
 
     semantic_units = build_semantic_units(pages)
@@ -429,7 +443,7 @@ def build_chunks(
         "created_at": datetime.now(timezone.utc).isoformat(),
         "source": source,
         "input": {
-            "path": str(parsed_json_path.resolve()),
+            "path": str(input_path.resolve()) if input_path else None,
             "schema_version": parsed.get("schema_version"),
         },
         "chunker": {

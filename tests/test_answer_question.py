@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import io
 import os
+import socket
 import sys
+import urllib.error
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,7 +15,10 @@ SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 from answer_question import (  # noqa: E402
+    DeepSeekError,
+    DeepSeekTimeout,
     answer_question,
+    call_deepseek,
     build_messages,
     check_citations,
     no_evidence_answer,
@@ -115,6 +121,39 @@ class AnswerQuestionTests(unittest.TestCase):
         self.assertEqual(
             overridden, ("test-key", "https://override.test", "override-model")
         )
+
+
+class DeepSeekErrorTests(unittest.TestCase):
+    def call(self) -> None:
+        call_deepseek(
+            api_key="k",
+            base_url="https://example.test",
+            model="m",
+            messages=[],
+            max_tokens=10,
+            temperature=0.2,
+            thinking="disabled",
+            reasoning_effort="high",
+            timeout_seconds=7,
+        )
+
+    def test_timeouts_are_told_apart_from_other_failures(self) -> None:
+        http_error = urllib.error.HTTPError("u", 500, "error", {}, io.BytesIO(b"boom"))
+        cases = [
+            (socket.timeout("read timed out"), DeepSeekTimeout),
+            (urllib.error.URLError(socket.timeout("connect timed out")), DeepSeekTimeout),
+            (urllib.error.URLError(ConnectionRefusedError()), DeepSeekError),
+            (http_error, DeepSeekError),
+        ]
+        for error, expected in cases:
+            with self.subTest(error=type(error).__name__), \
+                 patch("answer_question.urllib.request.urlopen", side_effect=error):
+                with self.assertRaises(expected) as raised:
+                    self.call()
+                self.assertEqual(type(raised.exception) is DeepSeekTimeout, expected is DeepSeekTimeout)
+
+    def test_errors_stay_runtime_errors_for_existing_callers(self) -> None:
+        self.assertTrue(issubclass(DeepSeekTimeout, RuntimeError))
 
 
 if __name__ == "__main__":

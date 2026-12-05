@@ -21,18 +21,23 @@ from semantic_search import (
 DEFAULT_RERANK_MODEL = "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1"
 
 
-def retrieve_candidates(
-    chunks: list[dict[str, Any]],
-    query: str,
-    model_name: str,
-    candidate_k: int,
-    local_files_only: bool,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def require_sentence_transformers() -> None:
+    try:
+        import sentence_transformers  # noqa: F401
+    except ImportError as exc:
+        raise RuntimeError(
+            "sentence-transformers is not installed. Run: "
+            "python3 -m pip install -r requirements-semantic.txt"
+        ) from exc
+
+
+def load_embedding_model(model_name: str, local_files_only: bool) -> Any:
+    require_sentence_transformers()
     from sentence_transformers import SentenceTransformer
 
     try:
         model_reference = resolve_model_reference(model_name, local_files_only)
-        model = SentenceTransformer(
+        return SentenceTransformer(
             model_reference,
             cache_folder=str(MODEL_CACHE),
             local_files_only=local_files_only,
@@ -44,16 +49,56 @@ def retrieve_candidates(
                 "Run again with --allow-download once while online."
             ) from exc
         raise
-    passage_texts = [f"passage: {chunk.get('text', '')}" for chunk in chunks]
-    query_text = f"query: {query}"
 
-    passage_vectors = model.encode(
-        passage_texts,
+
+def load_rerank_model(model_name: str, local_files_only: bool) -> Any:
+    require_sentence_transformers()
+    from sentence_transformers import CrossEncoder
+
+    try:
+        model_reference = resolve_model_reference(model_name, local_files_only)
+        return CrossEncoder(
+            model_reference,
+            cache_folder=str(MODEL_CACHE),
+            local_files_only=local_files_only,
+        )
+    except Exception as exc:
+        if local_files_only:
+            raise RuntimeError(
+                f"Rerank model is not available in local cache: {model_name}. "
+                "Run again with --allow-download once while online."
+            ) from exc
+        raise
+
+
+def encode_passages(model: Any, chunks: list[dict[str, Any]]) -> Any:
+    """Embed chunk texts. The vectors depend only on the chunks, so they can be stored."""
+    return model.encode(
+        [f"passage: {chunk.get('text', '')}" for chunk in chunks],
         normalize_embeddings=True,
         show_progress_bar=False,
     )
+
+
+def retrieve_candidates(
+    chunks: list[dict[str, Any]],
+    query: str,
+    model_name: str,
+    candidate_k: int,
+    local_files_only: bool,
+    model: Any = None,
+    passage_vectors: Any = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Rank chunks by similarity, reusing a loaded model and stored vectors when given."""
+    if model is None:
+        model = load_embedding_model(model_name, local_files_only)
+    if passage_vectors is None:
+        passage_vectors = encode_passages(model, chunks)
+    elif len(passage_vectors) != len(chunks):
+        raise ValueError("passage_vectors needs exactly one vector per chunk.")
+
     query_vector = model.encode(
-        query_text,
+        f"query: {query}",
         normalize_embeddings=True,
         show_progress_bar=False,
     )
@@ -91,23 +136,10 @@ def rerank_candidates(
     query: str,
     model_name: str,
     local_files_only: bool,
+    model: Any = None,
 ) -> list[dict[str, Any]]:
-    from sentence_transformers import CrossEncoder
-
-    try:
-        model_reference = resolve_model_reference(model_name, local_files_only)
-        model = CrossEncoder(
-            model_reference,
-            cache_folder=str(MODEL_CACHE),
-            local_files_only=local_files_only,
-        )
-    except Exception as exc:
-        if local_files_only:
-            raise RuntimeError(
-                f"Rerank model is not available in local cache: {model_name}. "
-                "Run again with --allow-download once while online."
-            ) from exc
-        raise
+    if model is None:
+        model = load_rerank_model(model_name, local_files_only)
     pairs = [(query, item["chunk"].get("text", "")) for item in candidates]
     scores = model.predict(pairs, show_progress_bar=False)
 
@@ -123,8 +155,8 @@ def rerank_candidates(
     return reranked
 
 
-def rerank_search(
-    chunks_json_path: Path,
+def rerank_chunks(
+    chunks: list[dict[str, Any]],
     query: str,
     top_k: int,
     candidate_k: int,
@@ -132,19 +164,17 @@ def rerank_search(
     rerank_model: str,
     snippet_chars: int,
     local_files_only: bool = True,
+    embedder: Any = None,
+    reranker: Any = None,
+    passage_vectors: Any = None,
 ) -> dict[str, Any]:
-    try:
-        import sentence_transformers  # noqa: F401
-    except ImportError as exc:
-        raise RuntimeError(
-            "sentence-transformers is not installed. Run: "
-            "python3 -m pip install -r requirements-semantic.txt"
-        ) from exc
+    """Retrieve and rerank chunks held in memory.
 
-    data = json.loads(chunks_json_path.read_text(encoding="utf-8"))
-    chunks = data.get("chunks", [])
+    A long-running service passes models it loaded once and vectors it stored, so a
+    question only encodes the question itself.
+    """
     if not chunks:
-        raise ValueError("No chunks found in the input JSON.")
+        raise ValueError("No chunks to search.")
 
     candidate_k = min(candidate_k, len(chunks))
     candidates, retrieval_metadata = retrieve_candidates(
@@ -153,12 +183,15 @@ def rerank_search(
         model_name=embedding_model,
         candidate_k=candidate_k,
         local_files_only=local_files_only,
+        model=embedder,
+        passage_vectors=passage_vectors,
     )
     reranked = rerank_candidates(
         candidates=candidates,
         query=query,
         model_name=rerank_model,
         local_files_only=local_files_only,
+        model=reranker,
     )
 
     results: list[dict[str, Any]] = []
@@ -193,12 +226,42 @@ def rerank_search(
             "uses_vector_database": False,
             "uses_llm": False,
         },
+        "results": results,
+    }
+
+
+def rerank_search(
+    chunks_json_path: Path,
+    query: str,
+    top_k: int,
+    candidate_k: int,
+    embedding_model: str,
+    rerank_model: str,
+    snippet_chars: int,
+    local_files_only: bool = True,
+) -> dict[str, Any]:
+    data = json.loads(chunks_json_path.read_text(encoding="utf-8"))
+    chunks = data.get("chunks", [])
+    result = rerank_chunks(
+        chunks=chunks,
+        query=query,
+        top_k=top_k,
+        candidate_k=candidate_k,
+        embedding_model=embedding_model,
+        rerank_model=rerank_model,
+        snippet_chars=snippet_chars,
+        local_files_only=local_files_only,
+    )
+
+    return {
+        "query": query,
+        "method": result["method"],
         "source": data.get("source", {}),
         "input": {
             "path": str(chunks_json_path.resolve()),
             "chunk_count": len(chunks),
         },
-        "results": results,
+        "results": result["results"],
     }
 
 

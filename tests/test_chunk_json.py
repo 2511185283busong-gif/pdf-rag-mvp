@@ -9,6 +9,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 from chunk_json import (  # noqa: E402
+    build_chunks_from_parsed,
     chunk_units,
     split_by_size,
     split_long_text,
@@ -158,6 +159,19 @@ class ChunkOverlapProvenanceTests(unittest.TestCase):
 
         self.assertEqual("".join(parts), text)
         self.assertTrue(all(len(part) <= 1100 for part in parts))
+
+
+class ParsedInputTests(unittest.TestCase):
+    def test_parsed_output_can_be_chunked_without_a_file(self) -> None:
+        parsed = {
+            "source": {"file_name": "manual.pdf"},
+            "pages": [{"page_number": 1, "text": "First paragraph"}],
+        }
+
+        result = build_chunks_from_parsed(parsed, target_chars=800, max_chars=1100, overlap_chars=0)
+
+        self.assertEqual([chunk["chunk_id"] for chunk in result["chunks"]], ["manual_chunk_0000"])
+        self.assertIsNone(result["input"]["path"])
 
 
 if __name__ == "__main__":

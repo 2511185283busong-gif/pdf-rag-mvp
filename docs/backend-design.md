@@ -1,37 +1,62 @@
-# 后端设计（第 1 步，待确认）
+# Backend Design
 
-目标：把现有的 PDF 问答流程做成一个 HTTP 服务。上传一次 PDF，解析、切块和向量都存进数据库，之后每次提问只算问题本身。
+This document describes the HTTP service in `backend/` and why it is built the way
+it is. For how to run it, see the "HTTP API" and "Run with Docker" sections of the
+[README](../README.md).
 
-本阶段**不做**：用户登录、Redis、PostgreSQL、多文档联合检索。
+## Goal and Scope
 
-## 1. 现有代码里要先解决的问题
+The command-line pipeline parses, chunks and embeds a PDF every time it answers a
+question. The service does that work once per upload and stores the result, so a
+question only embeds the question itself.
 
-读完 `scripts/` 后，发现直接调用会有三个问题：
+In scope:
 
-| 问题 | 位置 | 影响 |
-| --- | --- | --- |
-| 每次检索都重新加载模型 | `rerank_search.py` 的 `retrieve_candidates` 和 `rerank_candidates` 在函数里创建模型 | 每次提问多花几秒 |
-| 每次提问都重算所有文本块的向量 | 同上，`passage_vectors` 每次都重新编码 | 文档越大越慢 |
-| 函数只接受 JSON 文件路径 | `build_chunks`、`rerank_search`、`build_context`、`answer_question` | 数据在数据库里时没法直接用 |
-| DeepSeek 超时和报错没有区分 | `call_deepseek` 把 HTTP 错误和连接失败都变成 `RuntimeError`，超时可能直接抛出 | 接口没法分别返回 502 和 504 |
+- Upload a PDF, process it in the background and report its status.
+- Ask questions about one document and get an answer with cited pages.
+- List and delete documents.
+- Run in a container without network access to Hugging Face.
 
-**处理方式：** 先对 `scripts/` 做一次小重构（我来做），让这些函数可以接收已经加载好的模型、文本块列表和已经算好的向量。原来的命令行用法保持不变，55 个测试必须全部通过。
+Out of scope for now: user accounts and authentication, rate limiting, search across
+several documents, OCR for scanned pages, and a separate job queue.
 
-## 2. 代码放在哪里
+## Changes to `scripts/` First
+
+Calling the existing scripts from a server had four problems:
+
+| Problem | Effect on a server |
+| --- | --- |
+| Retrieval and reranking loaded their models inside each call | Every question paid several seconds of model loading |
+| Every chunk was embedded again on each search | Question latency grew with document size |
+| Functions took JSON file paths | Chunks held in a database could not be passed in |
+| DeepSeek timeouts and HTTP errors raised the same `RuntimeError` | The API could not tell a `504` from a `502` |
+
+The functions now accept already loaded models, chunk lists and precomputed vectors
+(`retrieve_candidates(..., model=, passage_vectors=)`, `rerank_chunks`,
+`build_context_from_chunks`, `answer_from_context`, `build_chunks_from_parsed`).
+DeepSeek failures raise `DeepSeekError`, and timeouts raise its subclass
+`DeepSeekTimeout`. The command-line behaviour did not change. Every existing test
+still passed, and the retrieval evaluation gave identical rankings while running in
+about 6 seconds instead of 20, because it now loads each model once.
+
+## Layout
 
 ```text
 backend/
-  main.py       FastAPI 应用、接口、启动时加载模型（lifespan）
-  schemas.py    Pydantic 请求和响应模型
-  db.py         建表、连接、所有 SQL
-  pipeline.py   调用 scripts/ 里的解析、切块、检索、回答函数
+  main.py      FastAPI app, settings, endpoints and startup
+  schemas.py   Pydantic request and response models
+  db.py        Schema, connections and every SQL statement
+  pipeline.py  The only module that calls scripts/: processing and answering
 tests/
-  test_api.py   用 TestClient 测接口，模型和 DeepSeek 用假的
+  test_backend_db.py  Database functions against an in-memory SQLite
+  test_api.py         Endpoints through TestClient with fake models and DeepSeek
+  pdf_fixture.py      Builds small text PDFs in code
 ```
 
-根目录已经有 Streamlit 的 `app.py`，所以入口叫 `backend/main.py`，避免重名。
+The entry point is `backend/main.py` because the Streamlit demo already uses
+`app.py` at the repository root.
 
-## 3. 表结构（SQLite）
+## Data Model
 
 ```sql
 CREATE TABLE documents (
@@ -52,129 +77,150 @@ CREATE TABLE chunks (
     chunk_index   INTEGER NOT NULL,
     text          TEXT    NOT NULL,
     page_range    TEXT,
-    source_pages  TEXT    NOT NULL,  -- JSON 数组，例如 [3, 4]
-    page_segments TEXT    NOT NULL,  -- JSON，引用页码要用
-    embedding     BLOB    NOT NULL,  -- 384 个 float32，共 1536 字节
+    source_pages  TEXT    NOT NULL,  -- JSON array, such as [3, 4]
+    page_segments TEXT    NOT NULL,  -- JSON, used to place [p#] markers
+    embedding     BLOB    NOT NULL,  -- 384 float32 values, 1536 bytes
     UNIQUE (document_id, chunk_index)
 );
 ```
 
-设计理由：
+- **`sha256 UNIQUE`.** The same file uploaded twice maps to one document. The
+  constraint, not only the lookup before the insert, decides this, so two parallel
+  uploads of one file cannot create two rows. The loser catches the
+  `IntegrityError` and returns the winner's document.
+- **`status`.** Processing takes seconds, so an upload is stored as `processing`
+  and a background task moves it to `ready` or `failed`, with the reason in `error`.
+- **`embedding_model`.** Vectors are only comparable with vectors from the same
+  model. Recording the model lets the API refuse to search a document embedded by a
+  model the server no longer loads, instead of returning a ranking that looks valid
+  but is meaningless.
+- **`ON DELETE CASCADE`.** Deleting a document deletes its chunks. SQLite ignores
+  foreign keys unless each connection runs `PRAGMA foreign_keys = ON`, so
+  `db.connect` does that, and a test fails if it is removed.
+- **`UNIQUE (document_id, chunk_index)`.** Prevents duplicate chunks and gives an
+  index starting with `document_id`, which loading a document's chunks uses.
+- **Vectors as BLOBs.** A question loads one document's vectors in one query and
+  scores them with numpy. A document has tens to hundreds of chunks, so this takes
+  milliseconds and needs no vector database.
+- **One transaction per save.** `save_chunks` inserts every chunk and sets the
+  status to `ready` in one transaction. If an insert fails, nothing is stored.
 
-- **`sha256 UNIQUE`：** 同一个 PDF 上传两次，直接返回已有的文档，不重复处理。`parse_pdf.py` 已经会算这个值。
-- **`status`：** 处理要几十秒，所以上传时先存成 `processing`，后台做完改成 `ready` 或 `failed`。
-- **`embedding_model`：** 记录向量是用哪个模型算的。以后换了模型，能发现旧向量不能再用。
-- **`ON DELETE CASCADE`：** 删除文档时自动删除它的文本块。**注意：SQLite 默认不检查外键**，每次连接都要执行 `PRAGMA foreign_keys = ON`，否则级联删除不会生效。
-- **`UNIQUE (document_id, chunk_index)`：** 防止重复写入，同时自带一个以 `document_id` 开头的索引，按文档查文本块时会用到它。
-- **向量存成 BLOB：** 一个文档的向量一次查出来，在内存里转成 numpy 数组计算相似度。单文档几百个块，不需要向量数据库；以后做多文档检索再换 pgvector。
-- **写入要放在一个事务里：** 所有文本块写完，再把状态改成 `ready`。中途出错就整体回滚，并把状态改成 `failed`，不会留下一半的数据。
+`GET /documents` returns each document with its chunk count in a single
+`LEFT JOIN ... GROUP BY` query rather than one count query per document. `LEFT JOIN`
+keeps documents that have no chunks yet.
 
-## 4. 接口
+## Endpoints
 
-| 方法和路径 | 作用 | 成功 | 失败 |
-| --- | --- | --- | --- |
-| `POST /documents` | 上传 PDF | `202` 新文档开始处理；`200` 文件已存在，返回已有文档 | `413` 文件太大，`415` 不是 PDF，`422` 没带文件 |
-| `GET /documents` | 列出所有文档及各自的文本块数量 | `200` | — |
-| `GET /documents/{id}` | 查看文档状态 | `200` | `404` |
-| `POST /documents/{id}/questions` | 提问 | `200` | `404`，`409` 文档还没处理完或处理失败，`422` 参数不对，`502` DeepSeek 报错，`503` 没配置 API key，`504` DeepSeek 超时 |
-| `DELETE /documents/{id}` | 删除文档 | `204` | `404`，`409` 正在处理中 |
-| `GET /health` | 服务是否在运行，以及加载了哪两个模型，Docker 会用 | `200` | — |
-
-### 上传：`POST /documents`
-
-- 表单字段 `file`，类型为 `multipart/form-data`。
-- 文件超过 20 MB 返回 `413`。文件开头不是 `%PDF-` 返回 `415`，只看扩展名不够。
-- 返回：
-
-```json
-{ "id": 7, "file_name": "lecture.pdf", "status": "processing" }
-```
-
-- 后台任务按顺序执行：解析 → 切块 → 计算向量 → 在一个事务里写入 → 改为 `ready`。任何一步出错，都改为 `failed`，并把错误原因写进 `error`。
-- 服务重启时，把还停在 `processing` 的文档改成 `failed`，因为它们的后台任务已经随进程丢失了。
-
-### 列表：`GET /documents`
-
-这个接口用来练习防 N+1：只用一条 SQL 查出所有文档和各自的文本块数量，不要先查文档、再循环逐个查数量。
-
-```sql
-SELECT d.id, d.file_name, d.status, d.page_count, COUNT(c.id) AS chunk_count
-FROM documents AS d
-LEFT JOIN chunks AS c ON c.document_id = d.id
-GROUP BY d.id
-ORDER BY d.id DESC;
-```
-
-用 `LEFT JOIN` 而不是 `JOIN`，是因为还在处理中的文档没有文本块，用 `JOIN` 会把它们漏掉。
-
-### 状态：`GET /documents/{id}`
-
-```json
-{
-  "id": 7,
-  "file_name": "lecture.pdf",
-  "status": "ready",
-  "error": null,
-  "page_count": 101,
-  "ocr_pages": 0,
-  "chunk_count": 19,
-  "created_at": "2026-12-05T10:00:00+00:00"
-}
-```
-
-### 提问：`POST /documents/{id}/questions`
-
-请求：
-
-```json
-{ "question": "ADOPT 算法是否完备？", "top_k": 2, "candidate_k": 20 }
-```
-
-| 字段 | 规则 | 默认值 |
+| Method and path | Success | Errors |
 | --- | --- | --- |
-| `question` | 去掉首尾空格后 1 到 1000 个字符 | 必填 |
-| `top_k` | 1 到 5 | 2 |
-| `candidate_k` | 1 到 50，且不能小于 `top_k` | 20 |
+| `POST /documents` | `202` new or retried upload, processing; `200` already uploaded | `413` too large, `415` not a PDF, `422` no file |
+| `GET /documents` | `200` | |
+| `GET /documents/{id}` | `200` | `404` |
+| `POST /documents/{id}/questions` | `200` | `404`; `409` not ready or embedded with another model; `422` invalid request; `502` DeepSeek error; `503` no API key; `504` DeepSeek timeout |
+| `DELETE /documents/{id}` | `204` | `404`, `409` still processing |
+| `GET /health` | `200` with the loaded model names | |
 
-`top_k > candidate_k` 时返回 `422`，这条规则要用 Pydantic 的 `model_validator` 写。
+A question has `question` (1 to 1000 characters after trimming), `top_k` (1 to 5,
+default 2) and `candidate_k` (1 to 50, default 20). A `model_validator` rejects
+`top_k` greater than `candidate_k` with `422`. The answer contains the text, the
+sources with their pages and rerank scores, the citation check and token usage.
+With no source above the rerank floor, it returns a fixed reply without calling
+DeepSeek.
 
-响应：
+## Upload Flow
 
-```json
-{
-  "answer": "……[S1, page 64]",
-  "sources": [
-    {
-      "source_id": "S1",
-      "page_range": "61-70",
-      "source_pages": [61, 62, 63, 64],
-      "rerank_score": 3.21,
-      "text": "……"
-    }
-  ],
-  "citation_check": { "...": "沿用 check_citations 的结果" },
-  "usage": { "prompt_tokens": 1200, "completion_tokens": 150 }
-}
-```
+1. Read at most the size limit plus one byte. More than the limit returns `413`
+   without reading the rest.
+2. Check that the file starts with `%PDF-`. The file name and content type come from
+   the client and prove nothing, so a mismatch returns `415`.
+3. Hash the bytes and look the document up by `sha256`:
+   - **Not found:** insert it as `processing`.
+   - **Failed:** reset it to `processing` and process it again (see below).
+   - **Processing or ready:** return it with `200` and do nothing else.
+4. Write the bytes to a temporary file, schedule the background task and return
+   `202` with the document id.
+5. The task parses, chunks, embeds and saves in one transaction. Any exception is
+   stored as `failed` with its message. A PDF with no text layer fails with a message
+   saying it may need OCR. The temporary file is deleted in every case.
 
-`sources` 为空时，说明没有找到足够的证据，`answer` 是固定的拒答文字，并且没有调用 DeepSeek。
+At startup, documents still `processing` are set to `failed`, because their
+background tasks died with the previous process.
 
-### 删除：`DELETE /documents/{id}`
+### Retrying a Failed Document
 
-- 成功返回 `204`，没有响应体。
-- 文档还在处理中时返回 `409`。否则后台任务会往一个已删除的文档里写文本块。
+A failed document would otherwise block its file forever, since the hash is unique
+and uploading it again only returned the failure. Now uploading the same file again
+retries it. `db.restart_failed` deletes the old chunks, clears the error and the
+recorded model, and sets the status to `processing` in one transaction. Its
+`UPDATE ... WHERE status = 'failed'` only matches once, so when two retries arrive
+together, one restarts the document and the other gets the current state with
+`200`.
 
-## 5. 运行方式
+## Embedding Model Check
 
-- **模型：** 在 `lifespan` 里加载一次，存在 `app.state`。模型加载完服务才开始接收请求，所以 `/health` 不需要“还在加载”的状态。测试时换成假模型，CI 不需要下载模型。
-- **接口用 `def` 而不是 `async def`：** 模型计算和 DeepSeek 请求都是同步阻塞的。普通 `def` 会被 FastAPI 放进线程池执行，不会卡住其他请求。
-- **配置：** API key、数据库路径、上传大小上限都从 `.env` 读取，不写死在代码里。
-- **Python 版本：** CI 要同时跑 3.9 和 3.13，FastAPI 的版本要选两个都支持的，安装时确认。
+Before answering, the endpoint compares the document's `embedding_model` with the
+model the server loaded. If they differ, it returns `409` and asks the client to
+delete and upload the document again. Re-embedding automatically would hide a slow,
+unexpected job inside a question request.
 
-## 6. 分工和顺序
+## Runtime Decisions
 
-1. **小重构 `scripts/`（我来做）：** 让函数可以接收模型、文本块和向量，并区分 DeepSeek 的超时和报错。完成标准：55 个测试全部通过，命令行用法不变。
-2. **`db.py` 和 `schemas.py`（你来写，我审查）。**
-3. **`main.py` 的上传和状态接口（你来写）：** 用 `/docs` 和 `curl -v` 测通 `202`、`200`、`404`、`413`、`415`。
-4. **提问、列表和删除接口（你来写）。**
-5. **`tests/test_api.py` 和 CI（一起做）。**
+- **Models load once in `lifespan`** and live in `app.state`. The server accepts
+  requests only after loading finishes, so `/health` needs no loading state. Tests
+  pass fake models to `create_app`, so CI never downloads a model.
+- **Endpoints are `def`, not `async def`.** Model inference, SQLite and the
+  DeepSeek request all block. FastAPI runs `def` endpoints in a thread pool, so one
+  slow question does not stall other requests. In an `async def` endpoint the same
+  calls would block the event loop.
+- **One SQLite connection per request.** A connection should not move between the
+  pool's threads, and opening one costs well under a millisecond.
+- **Background tasks instead of a queue.** FastAPI's `BackgroundTasks` keeps the
+  deployment to one process. The cost is that a restart loses running tasks, which
+  the startup check and the retry path handle. A separate worker becomes worth it
+  once several server processes or long OCR jobs are involved.
+- **Configuration.** `Settings.from_env` reads `RAG_DB_PATH`, `RAG_MAX_UPLOAD_MB`
+  and `RAG_ALLOW_MODEL_DOWNLOAD` after loading `.env`, so these settings work from
+  the file as well as from the environment. A variable already set in the
+  environment wins over the file. The DeepSeek key, base URL and model come from the
+  same file.
+
+## Docker Image
+
+- **CPU-only PyTorch.** The default Linux wheel bundles CUDA libraries, several GB
+  the service never uses.
+- **Models are downloaded at build time,** and the image sets `HF_HUB_OFFLINE=1`, so
+  a container starts without network access and every container runs the same model
+  files.
+- **Non-root user.** The image creates the `app` user and switches to it before
+  downloading the models, so the model cache belongs to the user the server runs as.
+  Downloading as root and then running `chown -R` would copy the roughly 1 GB cache
+  into another layer.
+- **`/app/data` is a volume** holding the SQLite database, so documents survive a
+  new container.
+- **A `HEALTHCHECK`** calls `/health` with the Python standard library, so the slim
+  image needs no `curl`.
+
+## Testing
+
+- `tests/test_backend_db.py` runs every database function against an in-memory
+  SQLite: cascading deletes, rollback of a failed save, the single list query, the
+  startup check and the retry rules.
+- `tests/test_api.py` drives the endpoints through `TestClient`. Fake models with
+  fixed vectors and scores replace the real ones, and a patched DeepSeek call returns
+  a fixed reply or raises its errors. Uploads use small PDFs built in
+  `tests/pdf_fixture.py`, so they go through the real parser and chunker. The tests
+  check that a question embeds only the question, not the stored chunks.
+- CI runs all tests on Python 3.11 and 3.13. A second job builds the Docker image,
+  starts it, waits for `/health`, uploads a generated PDF and waits until it is
+  `ready`.
+
+## Future Work
+
+- **PostgreSQL with pgvector** for search across documents and an approximate
+  nearest-neighbour index once the number of chunks grows.
+- **Authentication and per-user documents,** then rate limiting on uploads and
+  questions, since each question costs a DeepSeek call.
+- **A job queue** (for example, a worker reading jobs from the database) if
+  processing moves to several processes or includes OCR.
+- **Re-embedding on model change** as an explicit admin operation, using the
+  recorded `embedding_model`.

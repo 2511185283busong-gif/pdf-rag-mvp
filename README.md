@@ -197,6 +197,8 @@ in SQLite, so a question only embeds the question itself.
 
 The models load at startup. Set `RAG_ALLOW_MODEL_DOWNLOAD=1` on a first run without
 cached models. The database defaults to `data/rag.db`; set `RAG_DB_PATH` to change it.
+These settings and `RAG_MAX_UPLOAD_MB` (default 20) can be set in `.env` or in the
+environment, which takes precedence.
 Interactive documentation is at `http://localhost:8000/docs`.
 
 ```bash
@@ -215,10 +217,10 @@ curl -H "content-type: application/json" \
 
 | Endpoint | Purpose | Responses |
 | --- | --- | --- |
-| `POST /documents` | Upload a PDF | `202` accepted for processing, `200` already uploaded, `413` too large, `415` not a PDF |
+| `POST /documents` | Upload a PDF | `202` accepted for processing (uploading a failed file again retries it), `200` already uploaded, `413` too large, `415` not a PDF |
 | `GET /documents` | List documents with chunk counts | `200` |
 | `GET /documents/{id}` | Processing status and page counts | `200`, `404` |
-| `POST /documents/{id}/questions` | Answer with cited sources | `200`, `404`, `409` not ready, `422` invalid request, `502`/`504` DeepSeek error or timeout, `503` no API key |
+| `POST /documents/{id}/questions` | Answer with cited sources | `200`, `404`, `409` not ready or embedded with a different model, `422` invalid request, `502`/`504` DeepSeek error or timeout, `503` no API key |
 | `DELETE /documents/{id}` | Delete a document and its chunks | `204`, `404`, `409` still processing |
 | `GET /health` | Loaded model names | `200` |
 

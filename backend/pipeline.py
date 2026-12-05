@@ -16,6 +16,7 @@ from answer_question import (  # noqa: E402
     DeepSeekError,
     DeepSeekTimeout,
     answer_from_context,
+    load_env_file,
     resolve_deepseek_config,
 )
 from chunk_json import (  # noqa: E402

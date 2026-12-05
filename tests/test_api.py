@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 import unittest
@@ -72,6 +73,29 @@ class ApiTestCase(unittest.TestCase):
             return db.create_document(conn, "slow.pdf", "hash-slow", "2026-12-05T10:00:00")
 
 
+class SettingsTests(unittest.TestCase):
+    def test_settings_are_read_from_the_env_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            env_file = Path(directory) / ".env"
+            env_file.write_text(
+                "RAG_DB_PATH=/tmp/from-file.db\nRAG_MAX_UPLOAD_MB=5\nRAG_ALLOW_MODEL_DOWNLOAD=1\n"
+            )
+            # A variable set in the environment wins over the file.
+            with patch.dict(os.environ, {"RAG_MAX_UPLOAD_MB": "7"}, clear=True):
+                settings = Settings.from_env(env_file)
+
+        self.assertEqual(settings.db_path, "/tmp/from-file.db")
+        self.assertEqual(settings.max_upload_bytes, 7 * 1024 * 1024)
+        self.assertTrue(settings.allow_model_download)
+        self.assertEqual(settings.env_file, env_file)
+
+    def test_defaults_apply_without_an_env_file(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            settings = Settings.from_env(Path("/nonexistent/.env"))
+
+        self.assertEqual(settings, Settings(env_file=Path("/nonexistent/.env")))
+
+
 class UploadTests(ApiTestCase):
     def test_upload_is_accepted_then_processed_in_the_background(self) -> None:
         client = self.client()
@@ -94,6 +118,19 @@ class UploadTests(ApiTestCase):
 
         self.assertEqual(second.status_code, 200)
         self.assertEqual(second.json(), {**first, "status": "ready"})
+
+    def test_uploading_a_failed_file_again_retries_it(self) -> None:
+        client = self.client()
+        with patch("backend.pipeline.encode_passages", side_effect=RuntimeError("out of memory")):
+            first = self.upload(client).json()
+        self.assertEqual(client.get(f"/documents/{first['id']}").json()["status"], "failed")
+
+        second = self.upload(client)
+
+        self.assertEqual(second.status_code, 202)
+        self.assertEqual(second.json(), {**first, "status": "processing"})
+        document = client.get(f"/documents/{first['id']}").json()
+        self.assertEqual((document["status"], document["error"]), ("ready", None))
 
     def test_a_file_without_the_pdf_header_is_rejected(self) -> None:
         response = self.upload(self.client(), data=b"hello", name="fake.pdf")
@@ -203,6 +240,19 @@ class QuestionTests(ApiTestCase):
         response = client.post(f"/documents/{document_id}/questions", json={"question": "q"})
 
         self.assertEqual(response.status_code, 409)
+
+    def test_document_from_another_embedding_model_is_a_conflict(self) -> None:
+        client = self.client()
+        document_id = self.ready_document(client)
+        with closing(db.connect(self.settings.db_path)) as conn, conn:
+            conn.execute(
+                "UPDATE documents SET embedding_model = 'old-model' WHERE id = ?", (document_id,)
+            )
+
+        response = client.post(f"/documents/{document_id}/questions", json={"question": "q"})
+
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("old-model", response.json()["detail"])
 
     def test_missing_api_key_is_unavailable(self) -> None:
         client = self.client(api_key="")

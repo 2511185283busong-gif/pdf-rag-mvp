@@ -11,7 +11,7 @@ import sqlite3
 import tempfile
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, closing, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -23,6 +23,7 @@ from backend.pipeline import (
     DeepSeekError,
     DeepSeekTimeout,
     Models,
+    load_env_file,
     resolve_deepseek_config,
 )
 from backend.schemas import Answer, Document, DocumentCreated, Health, QuestionRequest
@@ -30,14 +31,22 @@ from backend.schemas import Answer, Document, DocumentCreated, Health, QuestionR
 
 @dataclass
 class Settings:
-    db_path: str = field(default_factory=lambda: os.environ.get("RAG_DB_PATH", "data/rag.db"))
-    max_upload_bytes: int = field(
-        default_factory=lambda: int(os.environ.get("RAG_MAX_UPLOAD_MB", "20")) * 1024 * 1024
-    )
-    allow_model_download: bool = field(
-        default_factory=lambda: os.environ.get("RAG_ALLOW_MODEL_DOWNLOAD") == "1"
-    )
+    db_path: str = "data/rag.db"
+    max_upload_bytes: int = 20 * 1024 * 1024
+    allow_model_download: bool = False
     env_file: Path = Path(".env")
+
+    @classmethod
+    def from_env(cls, env_file: Path = Path(".env")) -> Settings:
+        """Read RAG_* settings from the environment, after filling it from the .env file."""
+        # Variables already set in the environment win over the file.
+        load_env_file(env_file)
+        return cls(
+            db_path=os.environ.get("RAG_DB_PATH", cls.db_path),
+            max_upload_bytes=int(os.environ.get("RAG_MAX_UPLOAD_MB", "20")) * 1024 * 1024,
+            allow_model_download=os.environ.get("RAG_ALLOW_MODEL_DOWNLOAD") == "1",
+            env_file=env_file,
+        )
 
 
 def create_app(
@@ -46,7 +55,7 @@ def create_app(
     deepseek: DeepSeekConfig | None = None,
 ) -> FastAPI:
     """Build the app. Tests pass fake models and DeepSeek settings; the server loads real ones."""
-    settings = settings or Settings()
+    settings = settings or Settings.from_env()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -117,10 +126,16 @@ def create_app(
                     # The same file arrived in a parallel request first.
                     existing = db.find_document_by_sha256(conn, sha256)
             if existing is not None:
-                response.status_code = 200
-                return DocumentCreated(
-                    id=existing["id"], file_name=existing["file_name"], status=existing["status"]
-                )
+                # Uploading a failed file again retries it; anything else returns the stored document.
+                if existing["status"] == "failed" and db.restart_failed(conn, existing["id"]):
+                    document_id = existing["id"]
+                    file_name = existing["file_name"]
+                else:
+                    response.status_code = 200
+                    current = db.get_document(conn, existing["id"]) or dict(existing)
+                    return DocumentCreated(
+                        id=current["id"], file_name=current["file_name"], status=current["status"]
+                    )
 
         with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as temporary:
             temporary.write(data)
@@ -155,6 +170,17 @@ def create_app(
                 raise HTTPException(
                     status_code=409, detail=f"Document is {document['status']}, not ready"
                 )
+            models: Models = app.state.models
+            # Vectors from another embedding model live in a different space, so
+            # comparing them with this model's question vector would rank nonsense.
+            if document["embedding_model"] != models.embedding_name:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Document was embedded with {document['embedding_model']}, "
+                        f"but the server uses {models.embedding_name}. Delete and upload it again."
+                    ),
+                )
             chunks, vectors = db.load_chunks(conn, document_id)
 
         try:
@@ -164,7 +190,7 @@ def create_app(
                 request.question,
                 request.top_k,
                 request.candidate_k,
-                app.state.models,
+                models,
                 deepseek_config,
             )
         except DeepSeekTimeout:

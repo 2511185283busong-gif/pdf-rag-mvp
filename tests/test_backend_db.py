@@ -95,6 +95,35 @@ class DocumentTests(DatabaseTestCase):
         self.assertEqual(db.get_document(self.conn, ready)["status"], "ready")
 
 
+class RestartTests(DatabaseTestCase):
+    def test_a_failed_document_restarts_without_its_old_results(self) -> None:
+        document_id = self.add_ready_document(chunk_count=2)
+        db.mark_failed(self.conn, document_id, "parse error")
+
+        self.assertTrue(db.restart_failed(self.conn, document_id))
+
+        document = db.get_document(self.conn, document_id)
+        self.assertEqual((document["status"], document["error"]), ("processing", None))
+        self.assertEqual(document["chunk_count"], 0)
+        self.assertIsNone(document["embedding_model"])
+
+    def test_only_failed_documents_restart(self) -> None:
+        processing = self.add_document("hash-a")
+        ready = self.add_ready_document(sha256="hash-b")
+
+        self.assertFalse(db.restart_failed(self.conn, processing))
+        self.assertFalse(db.restart_failed(self.conn, ready))
+        self.assertEqual(db.get_document(self.conn, ready)["chunk_count"], 2)
+
+    def test_a_failed_document_restarts_only_once(self) -> None:
+        document_id = self.add_document()
+        db.mark_failed(self.conn, document_id, "parse error")
+
+        self.assertTrue(db.restart_failed(self.conn, document_id))
+        # A second retry arriving at the same time finds it processing already.
+        self.assertFalse(db.restart_failed(self.conn, document_id))
+
+
 class ChunkTests(DatabaseTestCase):
     def test_saved_chunks_load_back_in_order(self) -> None:
         document_id = self.add_ready_document(chunk_count=3)

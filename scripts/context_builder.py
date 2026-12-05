@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from rerank_search import DEFAULT_RERANK_MODEL, rerank_search
+from rerank_search import DEFAULT_RERANK_MODEL, rerank_chunks
 from semantic_search import DEFAULT_MODEL
 
 
@@ -72,10 +72,47 @@ def build_context(
 ) -> dict[str, Any]:
     data = json.loads(chunks_json_path.read_text(encoding="utf-8"))
     chunks = data.get("chunks", [])
+    result = build_context_from_chunks(
+        chunks=chunks,
+        query=query,
+        top_k=top_k,
+        candidate_k=candidate_k,
+        embedding_model=embedding_model,
+        rerank_model=rerank_model,
+        max_context_chars=max_context_chars,
+        max_chunk_chars=max_chunk_chars,
+        local_files_only=local_files_only,
+        min_rerank_score=min_rerank_score,
+    )
+    return {
+        **result,
+        "source": data.get("source", {}),
+        "input": {
+            "path": str(chunks_json_path.resolve()),
+            "chunk_count": len(chunks),
+        },
+    }
+
+
+def build_context_from_chunks(
+    chunks: list[dict[str, Any]],
+    query: str,
+    top_k: int,
+    candidate_k: int,
+    embedding_model: str,
+    rerank_model: str,
+    max_context_chars: int,
+    max_chunk_chars: int,
+    local_files_only: bool = True,
+    min_rerank_score: float = DEFAULT_MIN_RERANK_SCORE,
+    embedder: Any = None,
+    reranker: Any = None,
+    passage_vectors: Any = None,
+) -> dict[str, Any]:
     chunks_by_id = {chunk.get("chunk_id"): chunk for chunk in chunks}
 
-    reranked = rerank_search(
-        chunks_json_path=chunks_json_path,
+    reranked = rerank_chunks(
+        chunks=chunks,
         query=query,
         top_k=top_k,
         candidate_k=candidate_k,
@@ -83,6 +120,9 @@ def build_context(
         rerank_model=rerank_model,
         snippet_chars=max_chunk_chars,
         local_files_only=local_files_only,
+        embedder=embedder,
+        reranker=reranker,
+        passage_vectors=passage_vectors,
     )
 
     sources: list[dict[str, Any]] = []
@@ -147,8 +187,6 @@ def build_context(
             "used_context_chars": len(context),
         },
         "method": reranked["method"],
-        "source": data.get("source", {}),
-        "input": reranked["input"],
     }
 
 

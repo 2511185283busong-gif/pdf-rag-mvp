@@ -30,8 +30,8 @@ class ContextBuilderTests(unittest.TestCase):
 
         self.assertEqual(chunk_context_text(chunk), "[p3] first [p4] second")
 
-    @patch("context_builder.rerank_search")
-    def test_sources_below_the_minimum_score_are_dropped(self, rerank_search) -> None:
+    @patch("context_builder.rerank_chunks")
+    def test_sources_below_the_minimum_score_are_dropped(self, rerank_chunks) -> None:
         chunks = {
             "source": {},
             "chunks": [
@@ -39,7 +39,7 @@ class ContextBuilderTests(unittest.TestCase):
                 {"chunk_id": "drop", "chunk_index": 1, "text": "unrelated"},
             ],
         }
-        rerank_search.return_value = {
+        rerank_chunks.return_value = {
             "results": [
                 {
                     "chunk_id": chunk_id,
@@ -76,8 +76,8 @@ class ContextBuilderTests(unittest.TestCase):
     def test_older_chunks_fall_back_to_plain_text(self) -> None:
         self.assertEqual(chunk_context_text({"text": "plain"}), "plain")
 
-    @patch("context_builder.rerank_search")
-    def test_context_including_headers_stays_within_budget(self, rerank_search) -> None:
+    @patch("context_builder.rerank_chunks")
+    def test_context_including_headers_stays_within_budget(self, rerank_chunks) -> None:
         chunks = {
             "source": {},
             "chunks": [
@@ -93,7 +93,7 @@ class ContextBuilderTests(unittest.TestCase):
                 },
             ],
         }
-        rerank_search.return_value = {
+        rerank_chunks.return_value = {
             "results": [
                 {
                     "chunk_id": "doc_chunk_0000",
